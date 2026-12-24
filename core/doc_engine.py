@@ -1063,42 +1063,70 @@ def _norm_path_for_compare(raw_path: Any) -> str | None:
         return s
 
 
+def _remap_reference_path(raw_path: Any, old_str: str, new_str: str) -> tuple[str, bool]:
+    """Remap an exact path or any path nested under a renamed/moved directory."""
+    raw_s = str(raw_path or "").strip()
+    if not raw_s:
+        return raw_s, False
+    norm = _norm_path_for_compare(raw_s)
+    old_norm = _norm_path_for_compare(old_str)
+    if raw_s == old_str or norm == old_str or (old_norm and norm == old_norm):
+        return new_str, True
+    if not norm or not old_norm:
+        return raw_s, False
+    try:
+        rel = Path(norm).relative_to(Path(old_norm))
+    except ValueError:
+        return raw_s, False
+    if str(rel) == ".":
+        return new_str, True
+    return str((Path(new_str) / rel)), True
+
+
 def _update_renamed_references(old_str: str, new_str: str) -> None:
     """Atomically update saved path references across files.json, config.json, apps.json, and knowledge_tree.json."""
-    # 1. files.json (files list)
+    # 1. files.json (files and dirs lists, including children of moved/renamed folders)
     idx = safe_io.load_files_index()
-    files_list = idx.get("files", [])
     files_changed = False
     updated_files: list[str] = []
-    for item in files_list:
-        if item == old_str or _norm_path_for_compare(item) == old_str:
-            updated_files.append(new_str)
-            files_changed = True
-        else:
-            updated_files.append(item)
+    for item in idx.get("files", []):
+        remapped, changed = _remap_reference_path(item, old_str, new_str)
+        updated_files.append(remapped)
+        files_changed = files_changed or changed
+    updated_dirs: list[str] = []
+    for item in idx.get("dirs", []):
+        remapped, changed = _remap_reference_path(item, old_str, new_str)
+        updated_dirs.append(remapped)
+        files_changed = files_changed or changed
     if files_changed:
-        idx["files"] = updated_files
+        idx["files"] = list(dict.fromkeys(updated_files))
+        idx["dirs"] = list(dict.fromkeys(updated_dirs))
         safe_io.save_files_index(idx)
 
-    # 2. config.json (private_files & default_progress_excel)
+    # 2. config.json (private_files, whitelist_dirs, default_progress_excel & default_notes_dir)
     cfg = load_config()
     cfg_changed = False
-    priv_list = cfg.get("private_files", [])
-    if isinstance(priv_list, list):
-        new_priv: list[str] = []
-        for p in priv_list:
-            if p == old_str or _norm_path_for_compare(p) == old_str:
-                new_priv.append(new_str)
-                cfg_changed = True
-            else:
-                new_priv.append(p)
-        if cfg_changed:
-            cfg["private_files"] = list(dict.fromkeys(new_priv))
+    for key in ("private_files", "whitelist_dirs"):
+        values = cfg.get(key, [])
+        if not isinstance(values, list):
+            continue
+        remapped_list: list[str] = []
+        key_changed = False
+        for p in values:
+            remapped, changed = _remap_reference_path(p, old_str, new_str)
+            remapped_list.append(remapped)
+            key_changed = key_changed or changed
+        if key_changed:
+            cfg[key] = list(dict.fromkeys(remapped_list))
+            cfg_changed = True
 
-    prog_excel = cfg.get("default_progress_excel", "")
-    if prog_excel and (prog_excel == old_str or _norm_path_for_compare(prog_excel) == old_str):
-        cfg["default_progress_excel"] = new_str
-        cfg_changed = True
+    for key in ("default_progress_excel", "default_notes_dir"):
+        value = cfg.get(key, "")
+        if value:
+            remapped, changed = _remap_reference_path(value, old_str, new_str)
+            if changed:
+                cfg[key] = remapped
+                cfg_changed = True
 
     if cfg_changed:
         save_config(cfg)
@@ -1117,11 +1145,9 @@ def _update_renamed_references(old_str: str, new_str: str) -> None:
                 new_fps: list[str] = []
                 ws_changed = False
                 for fp in ws["file_paths"]:
-                    if fp == old_str or _norm_path_for_compare(fp) == old_str:
-                        new_fps.append(new_str)
-                        ws_changed = True
-                    else:
-                        new_fps.append(fp)
+                    remapped, changed = _remap_reference_path(fp, old_str, new_str)
+                    new_fps.append(remapped)
+                    ws_changed = ws_changed or changed
                 if ws_changed:
                     ws["file_paths"] = list(dict.fromkeys(new_fps))
                     apps_changed = True
@@ -1143,16 +1169,25 @@ def _update_renamed_references(old_str: str, new_str: str) -> None:
                     if not isinstance(f_entry, dict):
                         continue
                     fp = f_entry.get("path")
-                    if fp and (fp == old_str or _norm_path_for_compare(fp) == old_str):
-                        f_entry["path"] = new_str
-                        tree_changed = True
+                    if fp:
+                        remapped, changed = _remap_reference_path(fp, old_str, new_str)
+                        if changed:
+                            f_entry["path"] = remapped
+                            tree_changed = True
             if tree_changed:
                 atomic_write_json(TREE_FILE, tree_data)
 
 
 def rename_file(path_str: str, new_name: str) -> dict[str, Any]:
-    """Safely rename a workspace file in-place and atomically update all saved references."""
+    """Safely rename a workspace file/folder in-place and atomically update all saved references."""
     target = safe_io.resolve_safe_path(path_str, must_exist=True)
+    protected_roots = {
+        DATA_DIR.resolve(),
+        get_default_notes_dir().resolve(),
+        (DATA_DIR / "trash").resolve(),
+    }
+    if target in protected_roots:
+        raise PermissionError("安全拦截：禁止重命名系统核心根目录")
 
     cleaned = str(new_name or "").strip()
     if not cleaned:
@@ -1167,7 +1202,7 @@ def rename_file(path_str: str, new_name: str) -> dict[str, Any]:
     if new_target.parent != target.parent:
         raise PermissionError("安全拦截：禁止跨目录重命名")
 
-    if new_target == target:
+    if new_target == target and target.name == cleaned:
         return {
             "old_path": str(target),
             "path": str(target),
@@ -1175,7 +1210,7 @@ def rename_file(path_str: str, new_name: str) -> dict[str, Any]:
             "ext": target.suffix.lower(),
         }
 
-    if new_target.exists():
+    if new_target.exists() and new_target != target:
         raise ValueError(f"目标文件名已存在：{new_target.name}")
 
     old_str = str(target)
